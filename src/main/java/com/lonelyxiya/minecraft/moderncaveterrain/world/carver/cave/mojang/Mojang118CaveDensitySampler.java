@@ -18,6 +18,10 @@ public class Mojang118CaveDensitySampler {
     private static final double OLD_WORLD_MAX_Y = 255.0D;
     private static final int INTERPOLATION_CELL_WIDTH = 4;
     private static final int INTERPOLATION_CELL_HEIGHT = 8;
+    /* NoiseRouterData#noodle() constants from Minecraft 1.18.2. */
+    private static final double NOODLE_TOGGLE_BIAS = 0.09D;
+    private static final double NOODLE_THICKNESS_BIAS = -0.02D;
+    private static final double NOODLE_RIDGE_MULTIPLIER = 1.35D;
     private static final int SURFACE_ENTRANCE_MAX_DEPTH = 24;
     private static final double SURFACE_ENTRANCE_VISIBLE_STRENGTH = 0.74D;
     private static final double SURFACE_ENTRANCE_CARVE_STRENGTH = 0.70D;
@@ -46,6 +50,7 @@ public class Mojang118CaveDensitySampler {
     private final double horizontalScale;
     private final double verticalScale;
     private final Map<Long, Double> interpolatedDensityCache = new HashMap<>();
+    private final Map<Long, NoodleNoiseSample> interpolatedNoodleCache = new HashMap<>();
 
     public Mojang118CaveDensitySampler(long seed, float horizontalScale, float verticalScale) {
         this.horizontalScale = horizontalScale;
@@ -77,11 +82,14 @@ public class Mojang118CaveDensitySampler {
         double mojangY = toMojangY(blockY);
         double interpolatedDensity = sampleInterpolatedDensity(blockX, mojangY, blockZ);
 
+        // The reference NoiseChunk interpolates the four Noodle inputs on the same cell lattice as the
+        // Cheese/Spaghetti route. Keep the final min here so the Noodle branch remains a density clamp.
         return Math.min(squeeze(interpolatedDensity), noodle(blockX, mojangY, blockZ));
     }
 
     void resetForChunk() {
         interpolatedDensityCache.clear();
+        interpolatedNoodleCache.clear();
     }
 
     private double sampleInterpolatedDensity(int blockX, double mojangY, int blockZ) {
@@ -272,16 +280,75 @@ public class Mojang118CaveDensitySampler {
             return 64.0D;
         }
 
-        double toggle = sample(noodle, blockX, mojangY, blockZ, 1.0D, 1.0D);
-        if (toggle < 0.0D) {
+        int cellX = floorDiv(blockX, INTERPOLATION_CELL_WIDTH);
+        int cellY = floorDiv((int) Math.floor(mojangY), INTERPOLATION_CELL_HEIGHT);
+        int cellZ = floorDiv(blockZ, INTERPOLATION_CELL_WIDTH);
+        double xFactor = (blockX - cellX * INTERPOLATION_CELL_WIDTH) / (double) INTERPOLATION_CELL_WIDTH;
+        double yFactor = (mojangY - cellY * INTERPOLATION_CELL_HEIGHT) / INTERPOLATION_CELL_HEIGHT;
+        double zFactor = (blockZ - cellZ * INTERPOLATION_CELL_WIDTH) / (double) INTERPOLATION_CELL_WIDTH;
+
+        NoodleNoiseSample sample000 = sampleNoodleCorner(cellX, cellY, cellZ);
+        NoodleNoiseSample sample100 = sampleNoodleCorner(cellX + 1, cellY, cellZ);
+        NoodleNoiseSample sample010 = sampleNoodleCorner(cellX, cellY + 1, cellZ);
+        NoodleNoiseSample sample110 = sampleNoodleCorner(cellX + 1, cellY + 1, cellZ);
+        NoodleNoiseSample sample001 = sampleNoodleCorner(cellX, cellY, cellZ + 1);
+        NoodleNoiseSample sample101 = sampleNoodleCorner(cellX + 1, cellY, cellZ + 1);
+        NoodleNoiseSample sample011 = sampleNoodleCorner(cellX, cellY + 1, cellZ + 1);
+        NoodleNoiseSample sample111 = sampleNoodleCorner(cellX + 1, cellY + 1, cellZ + 1);
+
+        double toggle = interpolateNoodleField(xFactor, yFactor, zFactor, sample000.toggle, sample100.toggle,
+                sample010.toggle, sample110.toggle, sample001.toggle, sample101.toggle, sample011.toggle,
+                sample111.toggle);
+        if (toggle + NOODLE_TOGGLE_BIAS < 0.0D) {
             return 64.0D;
         }
 
-        double thickness = mappedNoise(noodleThickness, blockX, mojangY, blockZ, 1.0D, 1.0D, -0.05D, -0.1D);
-        double ridgeA = Math.abs(sample(noodleRidgeA, blockX, mojangY, blockZ, 2.6666666666666665D, 2.6666666666666665D));
-        double ridgeB = Math.abs(sample(noodleRidgeB, blockX, mojangY, blockZ, 2.6666666666666665D, 2.6666666666666665D));
+        double thickness = interpolateNoodleField(xFactor, yFactor, zFactor, sample000.thickness,
+                sample100.thickness, sample010.thickness, sample110.thickness, sample001.thickness,
+                sample101.thickness, sample011.thickness, sample111.thickness);
+        double ridgeA = interpolateNoodleField(xFactor, yFactor, zFactor, sample000.ridgeA, sample100.ridgeA,
+                sample010.ridgeA, sample110.ridgeA, sample001.ridgeA, sample101.ridgeA, sample011.ridgeA,
+                sample111.ridgeA);
+        double ridgeB = interpolateNoodleField(xFactor, yFactor, zFactor, sample000.ridgeB, sample100.ridgeB,
+                sample010.ridgeB, sample110.ridgeB, sample001.ridgeB, sample101.ridgeB, sample011.ridgeB,
+                sample111.ridgeB);
 
-        return thickness + 1.5D * Math.max(ridgeA, ridgeB);
+        return thickness + NOODLE_THICKNESS_BIAS
+                + NOODLE_RIDGE_MULTIPLIER * Math.max(Math.abs(ridgeA), Math.abs(ridgeB));
+    }
+
+    private NoodleNoiseSample sampleNoodleCorner(int cellX, int cellY, int cellZ) {
+        long key = interpolationKey(cellX, cellY, cellZ);
+        NoodleNoiseSample cached = interpolatedNoodleCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        int blockX = cellX * INTERPOLATION_CELL_WIDTH;
+        double mojangY = cellY * (double) INTERPOLATION_CELL_HEIGHT;
+        int blockZ = cellZ * INTERPOLATION_CELL_WIDTH;
+        NoodleNoiseSample sample;
+        if (mojangY < -60.0D || mojangY > 320.0D) {
+            sample = new NoodleNoiseSample(-1.0D, 0.0D, 0.0D, 0.0D);
+        }
+        else {
+            sample = new NoodleNoiseSample(
+                    this.sample(noodle, blockX, mojangY, blockZ, 1.0D, 1.0D),
+                    mappedNoise(noodleThickness, blockX, mojangY, blockZ, 1.0D, 1.0D, -0.05D, -0.1D),
+                    this.sample(noodleRidgeA, blockX, mojangY, blockZ, 2.6666666666666665D, 2.6666666666666665D),
+                    this.sample(noodleRidgeB, blockX, mojangY, blockZ, 2.6666666666666665D, 2.6666666666666665D));
+        }
+        interpolatedNoodleCache.put(key, sample);
+        return sample;
+    }
+
+    private static double interpolateNoodleField(double xFactor, double yFactor, double zFactor,
+                                                  double sample000, double sample100,
+                                                  double sample010, double sample110,
+                                                  double sample001, double sample101,
+                                                  double sample011, double sample111) {
+        return lerp3(xFactor, yFactor, zFactor, sample000, sample100, sample010, sample110,
+                sample001, sample101, sample011, sample111);
     }
 
     private double pillars(int blockX, double mojangY, int blockZ) {
@@ -436,6 +503,20 @@ public class Mojang118CaveDensitySampler {
             result--;
         }
         return result;
+    }
+
+    private static class NoodleNoiseSample {
+        private final double toggle;
+        private final double thickness;
+        private final double ridgeA;
+        private final double ridgeB;
+
+        private NoodleNoiseSample(double toggle, double thickness, double ridgeA, double ridgeB) {
+            this.toggle = toggle;
+            this.thickness = thickness;
+            this.ridgeA = ridgeA;
+            this.ridgeB = ridgeB;
+        }
     }
 
     private static double clampedMap(double value, double fromMin, double fromMax, double toMin, double toMax) {
